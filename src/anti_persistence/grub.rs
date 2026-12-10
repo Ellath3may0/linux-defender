@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::core::scan::{effective_line, read_text_file, read_text_files, suspicious_matches};
-use crate::core::{DefenderContext, Result};
+use crate::core::{Action, DefenderContext, Finding, Result, Severity};
 
 /// Where the kernel command line is configured.
 const DEFAULT_GRUB: &str = "/etc/default/grub";
@@ -47,6 +47,17 @@ const DANGEROUS_PARAMS: &[(&str, &str)] = &[
     ("init=", "replaces PID 1 with another program"),
     ("rdinit=", "replaces the initramfs init"),
     ("single", "boots to single-user root shell"),
+    ("emergency", "boots to an emergency root shell"),
+    ("rd.break", "drops to a root shell in the initramfs"),
+    ("systemd.unit=rescue.target", "boots to a rescue root shell"),
+    (
+        "systemd.unit=emergency.target",
+        "boots to an emergency root shell",
+    ),
+    (
+        "systemd.debug-shell",
+        "opens a root shell on tty9 with no password",
+    ),
     ("selinux=0", "disables SELinux"),
     ("apparmor=0", "disables AppArmor"),
     ("enforcing=0", "puts SELinux in permissive mode"),
@@ -55,17 +66,89 @@ const DANGEROUS_PARAMS: &[(&str, &str)] = &[
 /// Check kernel parameters and `/etc/grub.d` scripts for boot-time tampering.
 pub fn run(ctx: &DefenderContext) -> Result {
     check_kernel_params(ctx);
+    check_running_cmdline(ctx);
+    check_bls_entries(ctx);
     check_grub_d(ctx);
     Ok(())
 }
 
+/// Dangerous parameters on the command line the kernel is running with right
+/// now. Config files only say what the next boot will use.
+fn check_running_cmdline(ctx: &DefenderContext) {
+    let Ok(cmdline) = std::fs::read_to_string("/proc/cmdline") else {
+        return;
+    };
+    for (param, reason) in DANGEROUS_PARAMS {
+        if contains_param(&cmdline, param) {
+            ctx.emit(
+                Finding::new(
+                    Severity::Critical,
+                    "grub",
+                    format!("Running kernel was booted with {param}: {reason}"),
+                    format!("/proc/cmdline: {}", cmdline.trim()),
+                )
+                .with_verdict(
+                    crate::core::Verdict::Investigate,
+                    "This is the live boot, not just config. Find which bootloader entry set it \
+                     (grubby --info=ALL, /boot/loader/entries) and fix it before the next reboot.",
+                ),
+            );
+        }
+    }
+}
+
+/// Boot Loader Spec entries (`/boot/loader/entries/*.conf`), which RHEL 9 /
+/// Rocky use instead of GRUB_CMDLINE_LINUX for per-kernel options.
+fn check_bls_entries(ctx: &DefenderContext) {
+    for (path, contents) in read_text_files(Path::new("/boot/loader/entries")) {
+        for line in contents.lines().filter_map(effective_line) {
+            let Some(opts) = line.strip_prefix("options") else {
+                continue;
+            };
+            for (param, reason) in DANGEROUS_PARAMS {
+                if contains_param(opts, param) {
+                    ctx.emit(
+                        Finding::new(
+                            Severity::High,
+                            "grub",
+                            format!("Boot entry {} sets {param}: {reason}", path.display()),
+                            format!("file: {}\nline: {}", path.display(), line),
+                        )
+                        .with_path(path.clone()),
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Report `GRUB_CMDLINE_*` entries that weaken or redirect the boot.
 fn check_kernel_params(ctx: &DefenderContext) {
+    // /etc/default/grub.d/*.cfg is sourced after /etc/default/grub (Ubuntu).
+    for (path, extra) in read_text_files(Path::new("/etc/default/grub.d")) {
+        for (line, reason) in inspect_cmdline(&extra) {
+            ctx.emit(
+                Finding::new(
+                    Severity::High,
+                    "grub",
+                    format!(
+                        "Dangerous kernel parameter in {}: {}",
+                        path.display(),
+                        reason
+                    ),
+                    format!("File: {}\nLine: {}", path.display(), line),
+                )
+                .with_path(path.clone()),
+            );
+        }
+    }
     let Some(contents) = read_text_file(Path::new(DEFAULT_GRUB)) else {
-        println!(
-            "[!] {} not found, skipping kernel parameter check",
-            DEFAULT_GRUB
-        );
+        if !ctx.in_tui() {
+            println!(
+                "[!] {} not found, skipping kernel parameter check",
+                DEFAULT_GRUB
+            );
+        }
         return;
     };
 
@@ -73,14 +156,33 @@ fn check_kernel_params(ctx: &DefenderContext) {
     ctx.debug(&format!("{} parameter finding(s)", findings.len()));
 
     if findings.is_empty() {
-        println!("[✓] No dangerous kernel parameters in {}", DEFAULT_GRUB);
+        if !ctx.in_tui() {
+            println!("[✓] No dangerous kernel parameters in {}", DEFAULT_GRUB);
+        }
         return;
     }
 
-    println!("[!] Dangerous kernel parameters in {}:", DEFAULT_GRUB);
-    for (line, reason) in findings {
-        println!("    {}", line);
-        println!("      [!] {}", reason);
+    if ctx.in_tui() {
+        for (line, reason) in findings {
+            ctx.emit(
+                Finding::new(
+                    Severity::High,
+                    "grub",
+                    format!("Dangerous kernel parameter: {}", reason),
+                    format!("File: {}\nLine: {}\nReason: {}", DEFAULT_GRUB, line, reason),
+                )
+                .with_action(Action::Manual(format!(
+                    "Edit {} and remove the dangerous parameter",
+                    DEFAULT_GRUB
+                ))),
+            );
+        }
+    } else {
+        println!("[!] Dangerous kernel parameters in {}:", DEFAULT_GRUB);
+        for (line, reason) in findings {
+            println!("    {}", line);
+            println!("      [!] {}", reason);
+        }
     }
 }
 
@@ -88,7 +190,9 @@ fn check_kernel_params(ctx: &DefenderContext) {
 fn check_grub_d(ctx: &DefenderContext) {
     let dir = Path::new(GRUB_D);
     if !dir.is_dir() {
-        println!("[!] {} not found, skipping boot script check", GRUB_D);
+        if !ctx.in_tui() {
+            println!("[!] {} not found, skipping boot script check", GRUB_D);
+        }
         return;
     }
 
@@ -101,7 +205,22 @@ fn check_grub_d(ctx: &DefenderContext) {
         .filter(|path| !is_stock_script(path))
         .collect();
 
-    if unexpected.is_empty() {
+    if ctx.in_tui() {
+        for path in &unexpected {
+            ctx.emit(
+                Finding::new(
+                    Severity::Medium,
+                    "grub",
+                    format!("Non-stock grub.d script: {}", path.display()),
+                    format!(
+                        "Script {} is not on the known-stock list. Verify it is expected.",
+                        path.display()
+                    ),
+                )
+                .with_path((*path).clone()),
+            );
+        }
+    } else if unexpected.is_empty() {
         println!("[✓] {} contains only recognised scripts", GRUB_D);
     } else {
         println!(
@@ -119,7 +238,19 @@ fn check_grub_d(ctx: &DefenderContext) {
     for (path, contents) in &files {
         let reasons = suspicious_matches(contents);
         if !reasons.is_empty() {
-            println!("[!] {} contains: {}", path.display(), reasons.join(", "));
+            if ctx.in_tui() {
+                ctx.emit(
+                    Finding::new(
+                        Severity::High,
+                        "grub",
+                        format!("Suspicious content in grub.d script: {}", path.display()),
+                        reasons.join(", "),
+                    )
+                    .with_path(path.clone()),
+                );
+            } else {
+                println!("[!] {} contains: {}", path.display(), reasons.join(", "));
+            }
         }
     }
 }
@@ -226,5 +357,18 @@ GRUB_CMDLINE_LINUX=""
     fn stock_script_names_are_recognised() {
         assert!(is_stock_script(Path::new("/etc/grub.d/10_linux")));
         assert!(!is_stock_script(Path::new("/etc/grub.d/99_backdoor")));
+    }
+
+    #[test]
+    fn rescue_targets_are_flagged_but_normal_targets_are_not() {
+        assert!(contains_param(
+            "ro quiet systemd.unit=rescue.target",
+            "systemd.unit=rescue.target"
+        ));
+        assert!(!contains_param(
+            "ro systemd.unit=multi-user.target",
+            "systemd.unit=rescue.target"
+        ));
+        assert!(contains_param("ro rd.break", "rd.break"));
     }
 }

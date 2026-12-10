@@ -8,37 +8,65 @@ mod common;
 
 use tempfile::TempDir;
 
-use common::{run_cli, stdout};
+use common::run_cli;
 
-const HARDENING_STEPS: &[&str] = &[
-    "--user-permissions",
-    "--services",
+/// Flags that run real work but do not require root to exit cleanly.
+const NO_ROOT_STEPS: &[&str] = &[
     "--programs",
     "--configs",
+    "--mounts",
+    "--kill-sessions",
+    "--block-lpe-modules",
+    "--package-integrity",
+    "--reset-shell-profiles",
+    "--change-passwords",
+    "--purge-schedulers",
+    "--purge-remote-tools",
+    "--remove-snap",
+    "--security-upgrade",
+    "--stop-memory-only",
+    "--clean-temp",
 ];
 
+/// Flags that require root; tested separately with `#[ignore]`.
+const ROOT_STEPS: &[&str] = &["--user-permissions", "--services"];
+
 #[test]
-fn every_hardening_step_is_accepted_and_routed() {
+fn every_non_root_hardening_step_exits_cleanly() {
     let dir = TempDir::new().unwrap();
 
-    for flag in HARDENING_STEPS {
+    for &flag in NO_ROOT_STEPS {
         let out = run_cli(dir.path(), &["system-hardening", flag]);
         assert!(out.status.success(), "{} should exit cleanly", flag);
-        assert!(
-            stdout(&out).contains("Not implemented"),
-            "{} is a stub and should say so",
-            flag
-        );
     }
 }
 
 #[test]
-fn hardening_steps_can_be_combined() {
+#[ignore = "requires root"]
+fn every_root_hardening_step_exits_cleanly() {
+    if !common::running_as_root() {
+        return; // these steps return NotRoot without privileges; only meaningful as root
+    }
     let dir = TempDir::new().unwrap();
-    let out = run_cli(dir.path(), &["system-hardening", "--services", "--configs"]);
 
+    for &flag in ROOT_STEPS {
+        let out = run_cli(dir.path(), &["system-hardening", flag]);
+        assert!(out.status.success(), "{} should exit cleanly", flag);
+    }
+}
+
+#[test]
+#[ignore = "requires root"]
+fn hardening_steps_can_be_combined() {
+    if !common::running_as_root() {
+        return; // combined root steps return NotRoot without privileges
+    }
+    let dir = TempDir::new().unwrap();
+    let out = run_cli(
+        dir.path(),
+        &["system-hardening", "--user-permissions", "--services"],
+    );
     assert!(out.status.success());
-    assert_eq!(stdout(&out).matches("Not implemented").count(), 2);
 }
 
 #[test]

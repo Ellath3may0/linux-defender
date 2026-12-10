@@ -2,27 +2,46 @@
 //!
 //! A malicious module runs in ring 0 and can hide itself from `lsmod`, so a
 //! clean result here is not proof of safety. What this can do reliably is spot
-//! a loaded module with no backing file in the kernel's module tree, and find
-//! the config that would reload one at boot.
+//! a loaded module with no backing file in the kernel's module tree, a module
+//! file no package installed, and the config that would reload one at boot.
+//!
+//! The kernel's taint flags record that an unsigned, out-of-tree, proprietary
+//! or force-loaded module has been loaded since boot, even after it unloads or
+//! hides. They are reported as context: DKMS drivers set some of them too.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::core::pkg::{detect_package_manager, unowned_paths};
 use crate::core::scan::{effective_line, read_text_file, read_text_files};
-use crate::core::{DefenderContext, DefenderError, Result};
+use crate::core::{Action, DefenderContext, DefenderError, Finding, Result, Severity, Verdict};
 
-/// Files and directories that cause a module to be loaded at boot.
+/// Kernel taint bitmask.
+const TAINTED: &str = "/proc/sys/kernel/tainted";
+/// Directory DKMS installs locally built modules into, below the module tree.
+const DKMS_SUBDIR: &str = "/updates/dkms/";
+/// Taint bits that mean a module the distribution did not build was loaded,
+/// as (bit, letter, meaning). See the kernel's `tainted-kernels` documentation.
+const MODULE_TAINTS: &[(u32, char, &str)] = &[
+    (0, 'P', "proprietary module loaded"),
+    (1, 'F', "module force-loaded"),
+    (3, 'R', "module force-unloaded"),
+    (12, 'O', "out-of-tree module loaded"),
+    (13, 'E', "unsigned module loaded"),
+];
+
+/// Files that list modules to load at boot.
 const LOAD_CONFIG_FILES: &[&str] = &["/etc/modules"];
-/// Directories of drop-in files naming modules to load at boot.
+/// Directories containing drop-in module-load configuration files.
 const LOAD_CONFIG_DIRS: &[&str] = &["/etc/modules-load.d", "/usr/lib/modules-load.d"];
 
 /// A module currently loaded into the kernel.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Module {
-    /// Module name as the kernel reports it.
+    /// Module name as reported by the kernel.
     pub name: String,
-    /// Size in bytes.
+    /// Memory footprint in bytes.
     pub size: u64,
     /// Other modules that depend on this one.
     pub used_by: Vec<String>,
@@ -32,35 +51,59 @@ pub struct Module {
 pub fn run(ctx: &DefenderContext) -> Result {
     let modules = loaded_modules()?;
     ctx.debug(&format!("{} module(s) loaded", modules.len()));
-    println!("[+] {} kernel module(s) loaded", modules.len());
+    ctx.log_msg(&format!("[+] {} kernel module(s) loaded", modules.len()));
 
-    report_untracked(ctx, &modules)?;
-    report_load_config();
+    if let Some(files) = report_untracked(ctx, &modules)? {
+        report_unowned(ctx, &modules, &files);
+    }
+    report_hidden_modules(ctx, &modules);
+    report_load_config(ctx);
+    report_taint(ctx);
+    report_ebpf(ctx);
+    report_modprobe_hooks(ctx);
 
-    println!("[!] A rootkit module can unlink itself from this list.");
-    println!("[!] Treat a clean result as weak evidence, not proof.");
+    ctx.emit(Finding::new(
+        Severity::Info,
+        "kernel_modules",
+        "A rootkit module can unlink itself from the module list — treat a clean result as weak evidence",
+        "Use specialized rootkit detectors (rkhunter, chkrootkit) for stronger assurance.",
+    ));
 
     Ok(())
 }
 
 /// Modules with no matching file under the running kernel's module tree.
-fn report_untracked(ctx: &DefenderContext, modules: &[Module]) -> Result {
+///
+/// Returns the module files found (normalised name to path), or `None` when
+/// the tree could not be located.
+fn report_untracked(
+    ctx: &DefenderContext,
+    modules: &[Module],
+) -> Result<Option<HashMap<String, PathBuf>>> {
     let Some(release) = kernel_release() else {
-        println!("[!] Could not determine kernel release; skipping on-disk check");
-        return Ok(());
+        ctx.emit(Finding::new(
+            Severity::Medium,
+            "kernel_modules",
+            "Could not determine kernel release — on-disk module check skipped",
+            "",
+        ));
+        return Ok(None);
     };
 
     let tree = PathBuf::from(format!("/lib/modules/{}", release));
     if !tree.is_dir() {
-        println!(
-            "[!] {} does not exist; skipping on-disk check",
-            tree.display()
-        );
-        return Ok(());
+        ctx.emit(Finding::new(
+            Severity::Medium,
+            "kernel_modules",
+            format!(
+                "{} does not exist — on-disk module check skipped",
+                tree.display()
+            ),
+            "",
+        ));
+        return Ok(None);
     }
 
-    // Build the set of available module names once; checking each loaded
-    // module against the tree individually would re-walk it ~100 times.
     let available = available_modules(&tree);
     ctx.debug(&format!(
         "{} module file(s) under {}",
@@ -70,33 +113,162 @@ fn report_untracked(ctx: &DefenderContext, modules: &[Module]) -> Result {
 
     let untracked: Vec<&Module> = modules
         .iter()
-        .filter(|m| !available.contains(&normalise(&m.name)))
+        .filter(|m| !available.contains_key(&normalise(&m.name)))
         .collect();
 
     if untracked.is_empty() {
-        println!("[✓] Every loaded module has a file in {}", tree.display());
-        return Ok(());
+        ctx.log_msg(&format!(
+            "[✓] Every loaded module has a file in {}",
+            tree.display()
+        ));
+        return Ok(Some(available));
     }
 
-    println!(
-        "[!] {} loaded module(s) have no file under {}:",
-        untracked.len(),
-        tree.display()
-    );
     for module in untracked {
-        println!(
-            "    - {} (used by: {})",
-            module.name,
-            module.used_by.join(", ")
+        ctx.emit(Finding::new(
+            Severity::High,
+            "kernel_modules",
+            format!("Module '{}' has no file under {}", module.name, tree.display()),
+            format!(
+                "name: {}\nused_by: {}\nnote: built-in and out-of-tree modules can explain this, but so can a rootkit.",
+                module.name,
+                if module.used_by.is_empty() { "-".to_string() } else { module.used_by.join(", ") }
+            ),
+        ));
+    }
+
+    Ok(Some(available))
+}
+
+/// Loaded modules whose file no package owns.
+///
+/// Files under the DKMS directory are built on the box from a packaged
+/// source, so they are expected to be unowned and are reported at a lower
+/// severity: a DKMS package is still a way to get a module built and loaded.
+fn report_unowned(ctx: &DefenderContext, modules: &[Module], files: &HashMap<String, PathBuf>) {
+    let loaded: Vec<String> = modules
+        .iter()
+        .filter_map(|m| files.get(&normalise(&m.name)))
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let unowned = unowned_paths(&loaded, detect_package_manager());
+    if unowned.is_empty() {
+        ctx.log_msg("[✓] Every loaded module file belongs to a package");
+        return;
+    }
+    for path in unowned {
+        let dkms = path.contains(DKMS_SUBDIR);
+        ctx.emit(
+            Finding::new(
+                if dkms {
+                    Severity::Medium
+                } else {
+                    Severity::High
+                },
+                "kernel_modules",
+                format!("Loaded module file {path} belongs to no package"),
+                format!(
+                    "file: {path}\nbuilt by DKMS: {}",
+                    if dkms { "yes" } else { "no" }
+                ),
+            )
+            .with_path(PathBuf::from(&path))
+            .with_verdict(
+                Verdict::Investigate,
+                if dkms {
+                    "DKMS builds this module on the box from a source package. Confirm the \
+                     DKMS package is one you installed (`dkms status`)."
+                } else {
+                    "Nothing installed this module through the package manager, yet the \
+                     kernel loaded it. Find where it came from before unloading it."
+                },
+            )
+            .with_action(Action::Manual(format!("modinfo {path}"))),
         );
     }
-    println!("[!] Built-in and out-of-tree modules can explain this, but so can a rootkit.");
+}
 
-    Ok(())
+/// Report kernel taint flags that mean a non-distribution module was loaded.
+fn report_taint(ctx: &DefenderContext) {
+    let Some(mask) = read_text_file(Path::new(TAINTED)).and_then(|t| t.trim().parse().ok()) else {
+        return;
+    };
+    let flags = module_taints(mask);
+    if flags.is_empty() {
+        ctx.log_msg("[✓] Kernel carries no module taint flags");
+        return;
+    }
+    let letters: String = flags.iter().map(|(c, _)| *c).collect();
+    let meanings: Vec<&str> = flags.iter().map(|(_, m)| *m).collect();
+    ctx.emit(
+        Finding::new(
+            Severity::Medium,
+            "kernel_modules",
+            format!("Kernel tainted [{letters}]: {}", meanings.join(", ")),
+            format!("{TAINTED} = {mask}\nflags: {}", meanings.join(", ")),
+        )
+        .with_context("taint", mask.to_string())
+        .with_verdict(
+            Verdict::Investigate,
+            "The flags persist after the module unloads or hides, so they record that \
+             one was loaded since boot. NVIDIA, VirtualBox and other DKMS drivers set \
+             them too; with none of those installed, look for a rootkit.",
+        )
+        .with_action(Action::Manual(
+            "dmesg | grep -i taint to see which module set it".to_string(),
+        )),
+    );
+}
+
+/// Report how many eBPF programs are loaded, when `bpftool` is available.
+///
+/// eBPF rootkits hook syscalls without a kernel module, so none of the module
+/// checks see them. systemd loads a handful of programs itself, so the count
+/// is context for the operator, not a verdict.
+fn report_ebpf(ctx: &DefenderContext) {
+    let Ok(out) = Command::new("bpftool").args(["prog", "show"]).output() else {
+        ctx.debug("bpftool not available — eBPF program count skipped");
+        return;
+    };
+    let count = count_bpf_programs(&String::from_utf8_lossy(&out.stdout));
+    if count == 0 {
+        return;
+    }
+    ctx.emit(
+        Finding::new(
+            Severity::Info,
+            "kernel_modules",
+            format!("{count} eBPF program(s) loaded"),
+            "systemd and container runtimes load some. eBPF rootkits hook syscalls \
+             without a kernel module, so review any program types you cannot explain.",
+        )
+        .with_action(Action::Manual("bpftool prog show".to_string())),
+    );
+}
+
+/// Number of programs in `bpftool prog show` output: one header line per
+/// program, starting with its numeric id and a colon.
+pub fn count_bpf_programs(output: &str) -> usize {
+    output
+        .lines()
+        .filter(|l| {
+            l.split_once(':')
+                .is_some_and(|(id, _)| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .count()
+}
+
+/// Decode the module-related bits of a taint mask as (letter, meaning).
+pub fn module_taints(mask: u64) -> Vec<(char, &'static str)> {
+    MODULE_TAINTS
+        .iter()
+        .filter(|(bit, _, _)| mask & (1u64 << bit) != 0)
+        .map(|(_, c, m)| (*c, *m))
+        .collect()
 }
 
 /// Report modules configured to load at boot.
-fn report_load_config() {
+fn report_load_config(ctx: &DefenderContext) {
     let mut entries: Vec<(PathBuf, Vec<String>)> = Vec::new();
 
     for file in LOAD_CONFIG_FILES {
@@ -119,46 +291,116 @@ fn report_load_config() {
     }
 
     if entries.is_empty() {
-        println!("[✓] No modules are configured to load at boot");
+        ctx.log_msg("[✓] No modules are configured to load at boot");
         return;
     }
 
-    println!("[+] Modules configured to load at boot:");
     for (path, names) in entries {
-        println!("    {} — {}", path.display(), names.join(", "));
+        ctx.emit(
+            Finding::new(
+                Severity::Medium,
+                "kernel_modules",
+                format!(
+                    "Boot-load config {} enables: {}",
+                    path.display(),
+                    names.join(", ")
+                ),
+                format!("file: {}\nmodules: {}", path.display(), names.join(", ")),
+            )
+            .with_path(path),
+        );
     }
 }
 
-/// Modules currently loaded, read from `/proc/modules`.
+/// `install`/`remove` lines in modprobe.d run an arbitrary shell command as
+/// root whenever the named module loads (often at every boot). Distros use
+/// a handful (`/bin/true` to blacklist, chaining to the real modprobe);
+/// anything that runs something else is reported.
+fn report_modprobe_hooks(ctx: &DefenderContext) {
+    for dir in [
+        "/etc/modprobe.d",
+        "/run/modprobe.d",
+        "/usr/lib/modprobe.d",
+        "/lib/modprobe.d",
+    ] {
+        for (path, contents) in read_text_files(Path::new(dir)) {
+            for line in contents.lines().filter_map(effective_line) {
+                let mut words = line.split_whitespace();
+                let kind = words.next().unwrap_or("");
+                if kind != "install" && kind != "remove" {
+                    continue;
+                }
+                let module = words.next().unwrap_or("?");
+                let cmd: Vec<&str> = words.collect();
+                let cmd = cmd.join(" ");
+                if modprobe_hook_is_benign(&cmd) {
+                    continue;
+                }
+                let reasons = crate::core::scan::suspicious_matches(&cmd);
+                ctx.emit(
+                    Finding::new(
+                        if reasons.is_empty() {
+                            Severity::Medium
+                        } else {
+                            Severity::Critical
+                        },
+                        "kernel_modules",
+                        format!("modprobe {kind} hook for {module} runs: {cmd}"),
+                        format!(
+                            "file: {}\nline: {}\npatterns: {}",
+                            path.display(),
+                            line,
+                            reasons.join(", ")
+                        ),
+                    )
+                    .with_path(path.clone()),
+                );
+            }
+        }
+    }
+}
+
+/// Stock hook commands: blacklisting with true/false, or chaining to the
+/// real modprobe with extra options.
+fn modprobe_hook_is_benign(cmd: &str) -> bool {
+    let first = cmd.split_whitespace().next().unwrap_or("");
+    let base = first.rsplit('/').next().unwrap_or(first);
+    matches!(base, "true" | "false")
+        || (base == "modprobe" || cmd.contains("$MODPROBE_OPTIONS"))
+            && !cmd.contains(';')
+            && !cmd.contains("&&")
+            && !cmd.contains('|')
+            && !crate::core::scan::mentions_volatile_dir(cmd)
+}
+
+/// Read and parse the currently loaded modules from `/proc/modules`.
 fn loaded_modules() -> Result<Vec<Module>> {
-    // /proc/modules is what lsmod reads; going direct avoids depending on it.
     let contents = read_text_file(Path::new("/proc/modules"))
         .ok_or_else(|| DefenderError::Command("could not read /proc/modules".to_string()))?;
-
     Ok(parse_proc_modules(&contents))
 }
 
-/// The running kernel's release string, via `uname -r`.
+/// Return the running kernel release string from `uname -r`.
 fn kernel_release() -> Option<String> {
     let output = Command::new("uname").arg("-r").output().ok()?;
     let release = String::from_utf8_lossy(&output.stdout).trim().to_string();
     (!release.is_empty()).then_some(release)
 }
 
-/// Every module name present in the kernel's module tree, normalised.
-fn available_modules(tree: &Path) -> HashSet<String> {
+/// Walk the kernel module tree and map each normalised module name to its file.
+fn available_modules(tree: &Path) -> HashMap<String, PathBuf> {
     walkdir::WalkDir::new(tree)
         .into_iter()
         .filter_map(|e| e.ok())
         .filter_map(|entry| {
             let name = entry.path().file_name()?.to_str()?;
-            module_stem(name).map(normalise)
+            let stem = module_stem(name).map(normalise)?;
+            Some((stem, entry.into_path()))
         })
         .collect()
 }
 
-/// Strip compression and `.ko` suffixes, returning `None` for files that are
-/// not modules at all (`modules.dep`, `modules.alias`, ...).
+/// Strip compression and `.ko` suffixes from a module filename, returning the bare stem.
 fn module_stem(filename: &str) -> Option<&str> {
     let stem = filename
         .strip_suffix(".zst")
@@ -169,12 +411,12 @@ fn module_stem(filename: &str) -> Option<&str> {
     stem.strip_suffix(".ko")
 }
 
-/// Module names are interchangeable between `-` and `_`; pick one.
+/// Replace hyphens with underscores so module names compare consistently.
 fn normalise(name: &str) -> String {
     name.replace('-', "_")
 }
 
-/// Parse `/proc/modules`: `name size refcount used_by state offset`.
+/// Parse `/proc/modules` text into a list of `Module` structs.
 fn parse_proc_modules(contents: &str) -> Vec<Module> {
     contents
         .lines()
@@ -203,7 +445,63 @@ fn parse_proc_modules(contents: &str) -> Vec<Module> {
         .collect()
 }
 
-/// Module names listed in a modules-load config.
+/// Cross-check /sys/module/ against lsmod — anything visible in sysfs but absent
+/// from /proc/modules removed itself from the module list (list_del_init), a classic
+/// rootkit self-hiding technique.
+fn report_hidden_modules(ctx: &DefenderContext, lsmod: &[Module]) {
+    let lsmod_names: HashSet<String> = lsmod.iter().map(|m| normalise(&m.name)).collect();
+
+    let sysfs = Path::new("/sys/module");
+    let entries = match std::fs::read_dir(sysfs) {
+        Ok(e) => e,
+        Err(err) => {
+            ctx.debug(&format!("/sys/module unreadable: {}", err));
+            return;
+        }
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        // Built-in pseudo-entries lack an `initstate` file; real loadable modules have one.
+        if !path.join("initstate").exists() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let norm = normalise(&name);
+        if !lsmod_names.contains(&norm) {
+            ctx.emit(
+                Finding::new(
+                    Severity::Critical,
+                    "kernel_modules",
+                    format!(
+                        "Module '{}' visible in /sys/module/ but hidden from lsmod — rootkit indicator",
+                        name
+                    ),
+                    format!(
+                        "name: {}\nsysfs path: {}\n\n\
+                         Kernel modules can call list_del_init(&THIS_MODULE->list) to remove \
+                         themselves from /proc/modules while remaining fully loaded and active. \
+                         This is the primary self-hiding technique used by LKM rootkits. \
+                         The module cannot be listed by lsmod or removed by name with rmmod \
+                         once hidden, but it remains in /sys/module/. \
+                         Inspect /sys/module/{}/initstate for its load state and attempt \
+                         rmmod {} — if that fails, a reboot is required to unload it.",
+                        name,
+                        path.display(),
+                        name,
+                        name,
+                    ),
+                )
+                .with_action(Action::Manual(format!("rmmod {}", name))),
+            );
+        }
+    }
+}
+
+/// Parse a module-load config file, returning the list of module names to load.
 fn config_modules(contents: &str) -> Vec<String> {
     contents
         .lines()
@@ -223,9 +521,34 @@ snd_hda_intel 57344 3 snd_hda_codec,snd_hwdep Live 0x0000000000000000
 ";
 
     #[test]
+    fn an_untainted_kernel_has_no_module_taints() {
+        assert!(module_taints(0).is_empty());
+        // W (warning, bit 9) is not about modules.
+        assert!(module_taints(1 << 9).is_empty());
+    }
+
+    #[test]
+    fn module_taints_decode_to_letters() {
+        let flags = module_taints((1 << 12) | (1 << 13) | 1);
+        let letters: String = flags.iter().map(|(c, _)| *c).collect();
+        assert_eq!(letters, "POE");
+    }
+
+    #[test]
+    fn bpf_program_headers_are_counted() {
+        let out = "\
+12: cgroup_device  tag 03b4eaae2f14641a  gpl
+\tloaded_at 2026-12-09T10:00:00+0000  uid 0
+\txlated 296B  jited 179B  memlock 4096B
+40: tracing  name evil  tag deadbeef  gpl
+";
+        assert_eq!(count_bpf_programs(out), 2);
+        assert_eq!(count_bpf_programs(""), 0);
+    }
+
+    #[test]
     fn parses_name_and_size() {
         let modules = parse_proc_modules(PROC_MODULES);
-
         assert_eq!(modules.len(), 3);
         assert_eq!(modules[0].name, "nf_tables");
         assert_eq!(modules[0].size, 274432);
@@ -271,5 +594,17 @@ snd_hda_intel 57344 3 snd_hda_codec,snd_hwdep Live 0x0000000000000000
     #[test]
     fn hyphen_and_underscore_names_normalise_together() {
         assert_eq!(normalise("snd-hda-intel"), normalise("snd_hda_intel"));
+    }
+
+    #[test]
+    fn modprobe_hooks_benign_vs_backdoor() {
+        assert!(modprobe_hook_is_benign("/bin/true"));
+        assert!(modprobe_hook_is_benign(
+            "/sbin/modprobe --ignore-install snd $CMDLINE_OPTS"
+        ));
+        assert!(!modprobe_hook_is_benign(
+            "/sbin/modprobe --ignore-install x; /tmp/.x/beacon"
+        ));
+        assert!(!modprobe_hook_is_benign("/usr/local/lib/.helper"));
     }
 }

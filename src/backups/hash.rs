@@ -39,7 +39,14 @@ pub fn compute(paths: &[&str]) -> Result<BTreeMap<String, String>> {
         }
 
         if src.is_file() {
-            hashes.insert((*path).to_string(), hash_file(src)?);
+            match hash_file(src) {
+                Ok(digest) => {
+                    hashes.insert((*path).to_string(), digest);
+                }
+                Err(_) => {
+                    // unreadable path — skip silently; backup.log records the failure
+                }
+            }
         } else if src.is_dir() {
             for entry in WalkDir::new(src).into_iter().filter_map(|e| e.ok()) {
                 let entry_path = entry.path();
@@ -49,7 +56,12 @@ pub fn compute(paths: &[&str]) -> Result<BTreeMap<String, String>> {
 
                 let key = entry_path.to_string_lossy().to_string();
                 let value = if entry_path.is_file() {
-                    hash_file(entry_path)?
+                    match hash_file(entry_path) {
+                        Ok(d) => d,
+                        Err(_) => {
+                            continue;
+                        }
+                    }
                 } else if entry_path.is_dir() {
                     MARKER_DIR.to_string()
                 } else {
@@ -67,9 +79,14 @@ pub fn compute(paths: &[&str]) -> Result<BTreeMap<String, String>> {
 }
 
 /// SHA-256 digest of one file, as lowercase hex.
+///
+/// The file is streamed through the hasher, so memory use stays constant no
+/// matter how large the file is.
 pub fn hash_file(path: &Path) -> Result<String> {
-    let contents = fs::read(path)?;
-    Ok(format!("{:x}", Sha256::digest(&contents)))
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 #[cfg(test)]

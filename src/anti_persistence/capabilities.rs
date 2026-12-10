@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::core::{DefenderContext, DefenderError, Result};
+use crate::core::{Action, DefenderContext, DefenderError, Finding, Result, Severity};
 
 /// Capabilities that hand an attacker root, or the means to get it, on any
 /// binary that carries them.
@@ -28,7 +28,17 @@ const DANGEROUS: &[(&str, &str)] = &[
     ("cap_chown", "can reassign ownership of any file"),
     ("cap_fowner", "bypasses ownership checks"),
     ("cap_sys_rawio", "raw device access"),
+    ("cap_setfcap", "can grant capabilities to other files"),
+    ("cap_setpcap", "can change process capability sets"),
+    ("cap_net_admin", "can rewrite firewall and routing"),
+    ("cap_bpf", "can load BPF programs (kernel hooks)"),
+    ("cap_sys_chroot", "chroot escape building block"),
+    ("cap_mknod", "can create device nodes"),
 ];
+
+/// A capability set that starts with `=` grants every capability
+/// (`/path =ep` in getcap's output): root in all but UID.
+const ALL_CAPS_REASON: &str = "grants ALL capabilities (equivalent to root)";
 
 /// A file carrying Linux capabilities.
 pub struct CapabilityFile {
@@ -42,7 +52,9 @@ pub struct CapabilityFile {
 
 /// Sweep the filesystem for files carrying capabilities and flag the dangerous ones.
 pub fn run(ctx: &DefenderContext) -> Result {
-    println!("[+] Searching for files with capabilities. This may take a moment...");
+    if !ctx.in_tui() {
+        println!("[+] Searching for files with capabilities. This may take a moment...");
+    }
 
     let output = Command::new("getcap")
         .args(["-r", "/"])
@@ -62,27 +74,54 @@ pub fn run(ctx: &DefenderContext) -> Result {
     ctx.debug(&format!("getcap reported {} file(s)", found.len()));
 
     if found.is_empty() {
-        println!("[✓] No files carry capabilities");
+        if !ctx.in_tui() {
+            println!("[✓] No files carry capabilities");
+        }
         return Ok(());
     }
 
     let flagged = found.iter().filter(|f| !f.reasons.is_empty()).count();
-    println!(
-        "[+] {} file(s) carry capabilities, {} flagged:",
-        found.len(),
-        flagged
-    );
 
-    for file in &found {
-        println!("    {} — {}", file.path.display(), file.capabilities);
-        if !file.reasons.is_empty() {
-            println!("      [!] {}", file.reasons.join("; "));
+    if ctx.in_tui() {
+        for file in &found {
+            let severity = if file.reasons.contains(&ALL_CAPS_REASON) {
+                Severity::Critical
+            } else if file.reasons.is_empty() {
+                Severity::Info
+            } else {
+                Severity::High
+            };
+            ctx.emit(
+                Finding::new(
+                    severity,
+                    "capabilities",
+                    format!("{} — {}", file.path.display(), file.capabilities),
+                    if file.reasons.is_empty() {
+                        String::new()
+                    } else {
+                        file.reasons.join("; ")
+                    },
+                )
+                .with_path(file.path.clone())
+                .with_action(Action::Manual(format!("setcap -r {}", file.path.display()))),
+            );
         }
-    }
-
-    if flagged > 0 {
-        println!("[!] Remove an unexpected capability with: setcap -r <file>");
-        println!("[!] Not done automatically — some are legitimate (ping, dumpcap).");
+    } else {
+        println!(
+            "[+] {} file(s) carry capabilities, {} flagged:",
+            found.len(),
+            flagged
+        );
+        for file in &found {
+            println!("    {} — {}", file.path.display(), file.capabilities);
+            if !file.reasons.is_empty() {
+                println!("      [!] {}", file.reasons.join("; "));
+            }
+        }
+        if flagged > 0 {
+            println!("[!] Remove an unexpected capability with: setcap -r <file>");
+            println!("[!] Not done automatically — some are legitimate (ping, dumpcap).");
+        }
     }
 
     Ok(())
@@ -99,11 +138,19 @@ fn parse_getcap(output: &str) -> Vec<CapabilityFile> {
             let (path, capabilities) = split_entry(line)?;
             let lowered = capabilities.to_lowercase();
 
-            let reasons = DANGEROUS
+            let mut reasons: Vec<&'static str> = DANGEROUS
                 .iter()
                 .filter(|(cap, _)| lowered.contains(cap))
                 .map(|(_, why)| *why)
                 .collect();
+            // `=ep` / `all=ep`: every capability. No name appears in the set,
+            // so the list above never matches it.
+            if lowered.starts_with('=')
+                || lowered.starts_with("all=")
+                || lowered.starts_with("all+")
+            {
+                reasons.insert(0, ALL_CAPS_REASON);
+            }
 
             Some(CapabilityFile {
                 path: PathBuf::from(path),
@@ -184,5 +231,12 @@ mod tests {
     fn empty_output_yields_nothing() {
         assert!(parse_getcap("").is_empty());
         assert!(parse_getcap("\n\n").is_empty());
+    }
+
+    #[test]
+    fn full_capability_set_is_flagged() {
+        let found = parse_getcap("/tmp/.x/sh =ep\n/usr/bin/ping cap_net_raw=ep\n");
+        assert!(found[0].reasons.contains(&ALL_CAPS_REASON));
+        assert!(found[1].reasons.is_empty());
     }
 }

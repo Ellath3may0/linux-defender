@@ -44,7 +44,15 @@ pub fn run(ctx: &DefenderContext, save_location: &Option<PathBuf>) -> Result {
     }
 
     let previous = parse_hashes_file(&hash_file_path)?;
-    let current = hash::compute_all()?;
+    // Re-hash exactly what the backups in this directory covered; a manifest
+    // from `--users` compared against every config path is all noise.
+    let roots = super::all::read_roots(&dir.join(super::all::ROOTS_FILE));
+    let current = if roots.is_empty() {
+        hash::compute_all()?
+    } else {
+        let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
+        hash::compute(&roots)?
+    };
 
     ctx.debug(&format!(
         "{} previous entries, {} current entries",
@@ -54,20 +62,26 @@ pub fn run(ctx: &DefenderContext, save_location: &Option<PathBuf>) -> Result {
 
     let diff = compare(&previous, &current);
 
-    println!("Comparison results against {}:", hash_file_path.display());
-    println!("  Added: {}", diff.added.len());
+    ctx.progress(&format!(
+        "Comparison results against {}:",
+        hash_file_path.display()
+    ));
+    ctx.progress(&format!("  Added: {}", diff.added.len()));
     for k in &diff.added {
-        println!("    + {}", k);
+        ctx.progress(&format!("    + {}", k));
     }
-    println!("  Removed: {}", diff.removed.len());
+    ctx.progress(&format!("  Removed: {}", diff.removed.len()));
     for k in &diff.removed {
-        println!("    - {}", k);
+        ctx.progress(&format!("    - {}", k));
     }
-    println!("  Changed: {}", diff.changed.len());
+    ctx.progress(&format!("  Changed: {}", diff.changed.len()));
     for (k, prev, curr) in &diff.changed {
-        println!("    * {}\n      prev: {}\n      curr: {}", k, prev, curr);
+        ctx.progress(&format!(
+            "    * {}\n      prev: {}\n      curr: {}",
+            k, prev, curr
+        ));
     }
-    println!("  Unchanged: {}", diff.unchanged);
+    ctx.progress(&format!("  Unchanged: {}", diff.unchanged));
 
     Ok(())
 }
@@ -99,7 +113,7 @@ pub fn parse_hashes_file(path: &Path) -> Result<BTreeMap<String, String>> {
 ///
 /// ```
 /// use std::collections::BTreeMap;
-/// use defender_cli::backups::compare_hashes::compare;
+/// use linux_defender::backups::compare_hashes::compare;
 ///
 /// let previous: BTreeMap<String, String> = [
 ///     ("/etc/hosts".to_string(), "aaa".to_string()),

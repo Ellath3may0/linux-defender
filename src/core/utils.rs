@@ -39,7 +39,7 @@ impl UserAccount {
     ///
     /// ```
     /// use std::path::PathBuf;
-    /// use defender_cli::core::UserAccount;
+    /// use linux_defender::core::UserAccount;
     ///
     /// let alice = UserAccount {
     ///     name: "alice".into(),
@@ -55,11 +55,14 @@ impl UserAccount {
     /// assert!(alice.can_log_in());
     /// assert!(!daemon.can_log_in());
     /// ```
+    ///
+    /// An empty shell field means `/bin/sh` to login(1) and sshd, so such an
+    /// account *can* log in and its dotfiles are checked.
     pub fn can_log_in(&self) -> bool {
-        !self.shell.is_empty()
-            && !self.shell.ends_with("/nologin")
-            && !self.shell.ends_with("/false")
-            && !self.shell.ends_with("/sync")
+        self.shell != "/dev/null"
+            && !["/nologin", "/false", "/sync", "/halt", "/shutdown"]
+                .iter()
+                .any(|s| self.shell.ends_with(s))
     }
 }
 
@@ -94,6 +97,18 @@ fn parse_passwd(contents: &str) -> Vec<UserAccount> {
         .collect()
 }
 
+/// Attempt to clear the immutable flag on `path` before a removal.
+///
+/// Runs `chattr -i <path>` and silently ignores all errors — the file may not
+/// be on an ext4 filesystem, or the process may lack the privilege. Callers
+/// should attempt this before any `rm` or file-write operation so that a
+/// red-team `chattr +i` does not silently defeat remediation.
+pub fn try_clear_immutable(path: &std::path::Path) {
+    let _ = std::process::Command::new("chattr")
+        .args(["-i", &path.to_string_lossy()])
+        .output();
+}
+
 /// Ask the operator a yes/no question. Anything but `y` is treated as no.
 pub fn prompt_yes(question: &str) -> Result<bool> {
     print!("{}\n> ", question);
@@ -103,6 +118,167 @@ pub fn prompt_yes(question: &str) -> Result<bool> {
     io::stdin().read_line(&mut answer)?;
 
     Ok(answer.trim().eq_ignore_ascii_case("y"))
+}
+
+/// Read one line from the controlling terminal with echo off, for secrets.
+///
+/// Uses `/dev/tty` rather than stdin so nothing redirected can supply or
+/// capture the answer. Returns `None` when there is no terminal or on EOF.
+/// Echo is restored before returning.
+pub fn prompt_hidden(prompt: &str) -> Option<String> {
+    use std::io::BufRead;
+    use std::os::fd::AsRawFd;
+
+    let mut tty = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()?;
+    let fd = tty.as_raw_fd();
+    let _ = write!(tty, "{prompt}");
+    let _ = tty.flush();
+    // SAFETY: termios is plain data; tcgetattr fills it or fails.
+    let mut old: libc::termios = unsafe { std::mem::zeroed() };
+    let have = unsafe { libc::tcgetattr(fd, &mut old) } == 0;
+    if have {
+        let mut quiet = old;
+        quiet.c_lflag &= !libc::ECHO;
+        // SAFETY: fd is the open tty; quiet is a valid termios copy.
+        unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &quiet) };
+    }
+    let mut line = String::new();
+    let read = io::BufReader::new(&tty).read_line(&mut line);
+    if have {
+        // SAFETY: restores the attributes read above on the same fd.
+        unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &old) };
+    }
+    let _ = writeln!(tty);
+    read.ok()
+        .filter(|n| *n > 0)
+        .map(|_| line.trim_end_matches(['\n', '\r']).to_string())
+}
+
+/// Ask the operator for a free-form string value.
+pub fn prompt_string(question: &str) -> Result<String> {
+    print!("{}\n> ", question);
+    io::stdout().flush()?;
+
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+
+    Ok(answer.trim().to_string())
+}
+
+/// Ask for a string value, using `default` if the operator presses Enter.
+pub fn prompt_string_default(question: &str, default: &str) -> Result<String> {
+    print!("{} [{}]\n> ", question, default);
+    io::stdout().flush()?;
+
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+
+    let trimmed = answer.trim();
+    if trimmed.is_empty() {
+        Ok(default.to_string())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+/// The first `max_chars` characters of `s`, cut on a character boundary.
+///
+/// Use this instead of byte slicing (`&s[..n]`) whenever `s` comes from a log
+/// line, a network banner, a crontab or any other input an attacker can shape:
+/// slicing through the middle of a multi-byte character panics.
+///
+/// # Examples
+///
+/// ```
+/// use linux_defender::core::truncate_chars;
+///
+/// assert_eq!(truncate_chars("hello", 4), "hell");
+/// assert_eq!(truncate_chars("héllo", 2), "hé");
+/// assert_eq!(truncate_chars("short", 80), "short");
+/// ```
+pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+/// True when the program name `name` is one of `patterns`, allowing only a
+/// version suffix (`python3.11`, `php8.2`, `php-fpm8.2`, `php8.1-fpm`).
+///
+/// A bare prefix test let `sh` match `sha256sum`, `shuf` and `shutdown`, and
+/// `go` match anything starting with "go".
+///
+/// # Examples
+///
+/// ```
+/// use linux_defender::core::program_name_matches;
+///
+/// assert!(program_name_matches("python3.11", &["python3"]));
+/// assert!(program_name_matches("php8.2-fpm", &["php"]));
+/// assert!(!program_name_matches("sha256sum", &["sh"]));
+/// assert!(!program_name_matches("gocryptfs", &["go"]));
+/// ```
+pub fn program_name_matches(name: &str, patterns: &[&str]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    let base = base.trim_end_matches(" (deleted)");
+    patterns.iter().any(|p| {
+        let Some(rest) = base.strip_prefix(&p.to_ascii_lowercase()) else {
+            return false;
+        };
+        if rest.is_empty() {
+            return true;
+        }
+        let rest = rest.strip_prefix(['-', '.', '_']).unwrap_or(rest);
+        rest.starts_with(|c: char| c.is_ascii_digit()) || rest == "fpm" || rest.starts_with("fpm")
+    })
+}
+
+/// Strip ANSI/VT100 escape sequences so raw output renders cleanly in ratatui.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek() {
+                Some(&'[') => {
+                    chars.next();
+                    for c2 in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&c2) {
+                            break;
+                        }
+                    }
+                }
+                Some(&']') => {
+                    chars.next();
+                    // OSC ends with BEL or ST (`ESC \\`); consume the `\\` of
+                    // ST too, or it leaks into the output.
+                    while let Some(c2) = chars.next() {
+                        if c2 == '\x07' {
+                            break;
+                        }
+                        if c2 == '\x1b' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    chars.next();
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -115,6 +291,27 @@ daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
 alice:x:1000:1000:Alice:/home/alice:/bin/zsh
 weird:x:1001:1001:Weird:/var/lib/weird:/bin/sh
 ";
+
+    #[test]
+    fn truncate_chars_never_splits_a_multibyte_character() {
+        // 3-byte characters: every byte offset that is not a multiple of 3
+        // would panic with a plain byte slice.
+        let s = "€€€€€€€€€€";
+        for n in 0..12 {
+            let cut = truncate_chars(s, n);
+            assert_eq!(cut.chars().count(), n.min(10));
+        }
+        // Replacement characters from a lossy decode of binary garbage.
+        let lossy = String::from_utf8_lossy(&[0xff; 100]).into_owned();
+        assert_eq!(truncate_chars(&lossy, 40).chars().count(), 40);
+    }
+
+    #[test]
+    fn osc_with_string_terminator_is_fully_stripped() {
+        assert_eq!(strip_ansi("\x1b]0;title\x1b\\done"), "done");
+        assert_eq!(strip_ansi("\x1b]0;title\x07ok"), "ok");
+        assert_eq!(strip_ansi("\x1b[31mred\x1b[0m"), "red");
+    }
 
     #[test]
     fn parses_name_home_and_shell() {

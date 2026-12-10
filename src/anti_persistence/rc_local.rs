@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use crate::core::scan::{effective_line, read_text_file, suspicious_matches};
-use crate::core::{DefenderContext, Result, prompt_yes, require_root};
+use crate::core::{Action, DefenderContext, Finding, Result, Severity, prompt_yes, require_root};
 
 /// Boot and shutdown scripts run as root, across distributions.
 const RC_FILES: &[&str] = &[
@@ -20,8 +20,13 @@ pub fn run(ctx: &DefenderContext) -> Result {
     let is_root = require_root().is_ok();
     let mut found_any = false;
 
+    let mut seen = std::collections::HashSet::new();
     for path in RC_FILES {
         let path = Path::new(path);
+        // /etc/rc.local is often a symlink to /etc/rc.d/rc.local.
+        if !seen.insert(path.canonicalize().unwrap_or_else(|_| path.to_path_buf())) {
+            continue;
+        }
         let Some(contents) = read_text_file(path) else {
             continue;
         };
@@ -38,6 +43,40 @@ pub fn run(ctx: &DefenderContext) -> Result {
         }
 
         found_any = true;
+
+        if ctx.in_tui() {
+            let detail = commands
+                .iter()
+                .map(|c| {
+                    let reasons = suspicious_matches(c);
+                    if reasons.is_empty() {
+                        c.clone()
+                    } else {
+                        format!("{}  [!] {}", c, reasons.join(", "))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            ctx.emit(
+                Finding::new(
+                    Severity::High,
+                    "rc_local",
+                    format!(
+                        "{} runs {} command(s) at boot",
+                        path.display(),
+                        commands.len()
+                    ),
+                    detail,
+                )
+                .with_path(path.to_path_buf())
+                .with_action(Action::Manual(format!(
+                    "printf '#!/bin/sh\\nexit 0\\n' > {}",
+                    path.display()
+                ))),
+            );
+            continue;
+        }
+
         println!(
             "[!] {} runs {} command(s) at boot:",
             path.display(),
@@ -67,7 +106,7 @@ pub fn run(ctx: &DefenderContext) -> Result {
         }
     }
 
-    if !found_any {
+    if !found_any && !ctx.in_tui() {
         println!("[✓] No rc.local scripts contain active commands");
     }
 
@@ -76,7 +115,13 @@ pub fn run(ctx: &DefenderContext) -> Result {
 
 /// Replace the file with a shebang and a bare `exit 0`, preserving the file so
 /// the boot sequence does not change shape, while removing what it does.
+///
+/// The original is copied into quarantine first (and an immutable flag
+/// cleared), so a wrong call can be put back.
 fn neutralise(path: &Path) -> Result {
+    crate::core::try_clear_immutable(path);
+    let saved = crate::core::context::quarantine_copy(path)?;
+    println!("[+] Original saved to {}", saved.display());
     std::fs::write(path, "#!/bin/sh\nexit 0\n")?;
     Ok(())
 }
